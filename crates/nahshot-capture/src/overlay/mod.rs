@@ -14,6 +14,7 @@ mod native;
 mod paint;
 #[cfg(not(target_os = "macos"))]
 mod session;
+#[cfg(not(target_os = "macos"))]
 pub mod toolbar;
 #[cfg(not(target_os = "macos"))]
 mod window;
