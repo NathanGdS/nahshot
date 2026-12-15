@@ -1,21 +1,24 @@
-.PHONY: dev build run test test-rust test-frontend test-scripts lint install clean release
+.PHONY: dev build run test test-rust test-frontend test-scripts lint install linux-deps clean release
 
 # Use Git Bash for the scripts. From PowerShell, plain "bash" is WSL's bash, where git
 # has no Windows credentials (a push then asks for user/password and fails).
 GIT_BASH := $(wildcard C:/Program?Files/Git/bin/bash.exe)
 BASH := $(if $(GIT_BASH),"$(GIT_BASH)",bash)
 
+EXE := $(if $(filter Windows_NT,$(OS)),.exe,)
+
 # Start development mode (hot-reload)
 dev:
 	npm --prefix ui run tauri dev
 
-# Build the installer (target/release/bundle/nsis) and target/release/nahshot.exe
+# Build the bundles for this OS (target/release/bundle: nsis on Windows, deb/rpm/appimage
+# on Linux, app/dmg on macOS) and the bare binary target/release/nahshot
 build:
 	npm --prefix ui run tauri build
 
 # Build and open the app
 run: build
-	./target/release/nahshot.exe
+	./target/release/nahshot$(EXE)
 
 # Run all tests
 test: test-frontend test-rust test-scripts
@@ -47,6 +50,10 @@ lint:
 # Install frontend dependencies
 install:
 	npm --prefix ui install
+
+# Install the system packages a Linux (Debian/Ubuntu) build needs
+linux-deps:
+	bash scripts/linux-deps.sh
 
 # Clean build artifacts
 clean:
