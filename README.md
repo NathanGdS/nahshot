@@ -1,6 +1,6 @@
 # nahshot
 
-> A lightweight Lightshot-style screenshot tool for Windows, Linux and macOS, where every capture lands in an organized gallery. Rust + Tauri v2.
+> A lightweight Lightshot-style screenshot tool for Windows and macOS, where every capture lands in an organized gallery. Rust + Tauri v2.
 
 nahshot is a screenshot app in the spirit of Lightshot: press Print Screen, select an area, annotate, then copy or save. The difference is that **no screenshot is ever lost**. Every confirmed capture is saved as a plain PNG in a folder organized by month and shows up in a gallery where you can browse by date, search, and organize with albums, tags and favorites. Organizing is optional: if you never touch anything, everything is still reachable by date. And it has to stay light, otherwise we'd just go back to Lightshot. That's why the capture overlay is native and the gallery only exists while it's open.
 
@@ -17,12 +17,10 @@ Grab the file for your system from the [Releases](https://github.com/NathanGdS/n
 |---|---|---|
 | Windows | `nahshot-<version>-windows-amd64-setup.exe` (or the standalone `.exe`) | Windows 10/11 64-bit with the WebView2 Runtime (bundled with Windows 11 and up-to-date Windows 10). No admin rights needed. |
 | macOS | `nahshot-<version>-macos-universal.dmg` (Apple silicon and Intel) | macOS 10.15+. The app is not signed by Apple: the first time, right-click it → Open (or run `xattr -dr com.apple.quarantine /Applications/nahshot.app`). Allow *Screen Recording* when asked. |
-| Linux | `.AppImage` (any distro), `.deb` (Debian/Ubuntu) or `.rpm` (Fedora/openSUSE), x86_64 | An X11 session or XWayland, WebKitGTK 4.1 and the AppIndicator library (the packages pull them in). |
 
 ### Platform differences
 
 - **Windows** has everything below.
-- **Linux** uses the same overlay and annotations, talking X11 (XWayland under Wayland). Print Screen is grabbed as a global hotkey; desktops that keep the key for themselves (GNOME does) make that fail, and the alternative hotkey still works. Under Wayland the screen itself is grabbed through the desktop's screenshot portal, which may ask for permission. The "saved" toast is a system notification.
 - **macOS** captures with the system's own selection (`screencapture -i`: drag a region, Space for a window, Esc to cancel): no annotation tools, and the capture is copied and saved to the gallery. nahshot lives in the menu bar. The "saved" toast is a system notification.
 
 ## Features
@@ -55,7 +53,7 @@ Grab the file for your system from the [Releases](https://github.com/NathanGdS/n
 
 On startup (release builds only) nahshot checks in the background for a new stable version. If one exists, it asks *Update now / Later*; on accept, it downloads the installer, closes, installs and reopens. You can also check manually in **Settings → Updates**.
 
-Under the hood it uses `tauri-plugin-updater`: the app reads `latest.json` from the latest GitHub release, downloads the installer for its platform (NSIS on Windows, the `.app.tar.gz` on macOS, the AppImage, or the `.deb`/`.rpm` when signed, on Linux) and verifies its minisign signature against the public key in `tauri.conf.json` before installing. Prereleases are never offered. Network failures only go to the log.
+Under the hood it uses `tauri-plugin-updater`: the app reads `latest.json` from the latest GitHub release, downloads the installer for its platform (NSIS on Windows, the `.app.tar.gz` on macOS) and verifies its minisign signature against the public key in `tauri.conf.json` before installing. Prereleases are never offered. Network failures only go to the log.
 
 > v0.1.0 has no updater: if you have it, install the next version manually once.
 
@@ -103,7 +101,6 @@ The script exits with code 1 if private bytes exceed 30 MB. To see latency, run 
 Prerequisites: stable Rust, Node.js, and per system:
 
 - **Windows** 10/11 64-bit: the MSVC toolchain and the WebView2 Runtime.
-- **Linux** (Debian/Ubuntu): `bash scripts/linux-deps.sh` installs everything (WebKitGTK, the tray library, the X11/PipeWire/D-Bus libraries for screen grabs and a font). Other distros need the same packages under their names.
 - **macOS**: the Xcode command line tools (`xcode-select --install`).
 
 ```powershell
@@ -111,7 +108,7 @@ npm --prefix ui install
 npm --prefix ui run tauri build    # same as `cargo tauri build`
 ```
 
-The bundles land in `target/release/bundle/`: `nsis/` on Windows (plus `target\release\nahshot.exe`), `deb/`, `rpm/` and `appimage/` on Linux, `macos/` and `dmg/` on macOS. The targets per system come from `src-tauri/tauri.<os>.conf.json`. For a universal macOS build: `rustup target add aarch64-apple-darwin x86_64-apple-darwin`, then `npm --prefix ui run tauri build -- --target universal-apple-darwin`. For development: `npm --prefix ui run tauri dev`.
+The bundles land in `target/release/bundle/`: `nsis/` on Windows (plus `target\release\nahshot.exe`), `macos/` and `dmg/` on macOS. The targets per system come from `src-tauri/tauri.<os>.conf.json`. For a universal macOS build: `rustup target add aarch64-apple-darwin x86_64-apple-darwin`, then `npm --prefix ui run tauri build -- --target universal-apple-darwin`. For development: `npm --prefix ui run tauri dev`.
 
 Tests:
 
@@ -135,16 +132,15 @@ make release            # next patch (e.g. v0.1.0 → v0.1.1)
 make release V=minor    # or V=major, V=1.2.0, V=1.2.0-beta.1
 ```
 
-[`scripts/release.sh`](scripts/release.sh) checks the branch, pending changes and whether `main` is in sync with origin, shows the next tag and asks for confirmation (`--dry-run` only shows it). Pushing a `v*` tag triggers [`release.yml`](.github/workflows/release.yml), which builds Windows, macOS (universal) and Linux in parallel (tests already ran on `main`'s CI, on all three), signs the updater bundles with the `TAURI_SIGNING_PRIVATE_KEY` secret, and publishes a GitHub release with every installer, their `.sig` files and a `latest.json` covering all platforms:
+[`scripts/release.sh`](scripts/release.sh) checks the branch, pending changes and whether `main` is in sync with origin, shows the next tag and asks for confirmation (`--dry-run` only shows it). Pushing a `v*` tag triggers [`release.yml`](.github/workflows/release.yml), which builds Windows and macOS (universal) in parallel (tests already ran on `main`'s CI, on both), signs the updater bundles with the `TAURI_SIGNING_PRIVATE_KEY` secret, and publishes a GitHub release with every installer, their `.sig` files and a `latest.json` covering all platforms:
 
 - Windows: `nahshot-<version>-windows-amd64-setup.exe` and the standalone `nahshot-<version>-windows-amd64.exe`
 - macOS: `nahshot-<version>-macos-universal.dmg` and `.app.tar.gz` (the updater's)
-- Linux: `nahshot-<version>-linux-amd64.AppImage`, `.deb`, `.rpm` and `.tar.gz` (the bare binary)
  Tags with a suffix (`-beta.1`) are published as prereleases and are not offered by the updater.
 
 ## Where screenshots live
 
-By default in the Pictures folder: `%USERPROFILE%\Pictures\nahshot` on Windows (including when it's on OneDrive), `~/Pictures/nahshot` on macOS and Linux (the XDG Pictures folder). Configurable:
+By default in the Pictures folder: `%USERPROFILE%\Pictures\nahshot` on Windows (including when it's on OneDrive), `~/Pictures/nahshot` on macOS. Configurable:
 
 ```
 nahshot\
@@ -160,7 +156,7 @@ nahshot\
 
 - They're regular PNGs, openable from Explorer even without the app. Uninstalling nahshot deletes nothing.
 - An album is a subfolder of `Álbuns\`. A folder created there in Explorer becomes an album.
-- Tags, favorites and capture dates live in a SQLite database in `%LOCALAPPDATA%\dev.nathangds.nahshot\` (`~/Library/Application Support/dev.nathangds.nahshot/` on macOS, `~/.local/share/dev.nathangds.nahshot/` on Linux), alongside the thumbnail cache. Settings live in `%APPDATA%\dev.nathangds.nahshot\settings.json` (macOS: same folder as the database; Linux: `~/.config/dev.nathangds.nahshot/`).
+- Tags, favorites and capture dates live in a SQLite database in `%LOCALAPPDATA%\dev.nathangds.nahshot\` (`~/Library/Application Support/dev.nathangds.nahshot/` on macOS), alongside the thumbnail cache. Settings live in `%APPDATA%\dev.nathangds.nahshot\settings.json` (macOS: same folder as the database).
 
 ## Roadmap
 

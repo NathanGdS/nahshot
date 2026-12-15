@@ -35,16 +35,11 @@ jobs:
       matrix:
         include:
           - { name: Windows, os: windows-latest }
-          - { name: Linux, os: ubuntu-24.04 }
           - { name: macOS, os: macos-latest }
     runs-on: ${{ matrix.os }}
 
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install Linux dependencies
-        if: runner.os == 'Linux'
-        run: bash scripts/linux-deps.sh
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
@@ -82,16 +77,11 @@ jobs:
       matrix:
         include:
           - { name: Windows, os: windows-latest }
-          - { name: Linux, os: ubuntu-24.04 }
           - { name: macOS, os: macos-latest }
     runs-on: ${{ matrix.os }}
 
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install Linux dependencies
-        if: runner.os == 'Linux'
-        run: bash scripts/linux-deps.sh
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable

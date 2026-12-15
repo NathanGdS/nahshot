@@ -1,4 +1,4 @@
-.PHONY: dev build run test test-rust test-frontend test-scripts lint install linux-deps clean release
+.PHONY: dev build run test test-rust test-frontend test-scripts lint install clean release
 
 # Use Git Bash for the scripts. From PowerShell, plain "bash" is WSL's bash, where git
 # has no Windows credentials (a push then asks for user/password and fails).
@@ -11,8 +11,8 @@ EXE := $(if $(filter Windows_NT,$(OS)),.exe,)
 dev:
 	npm --prefix ui run tauri dev
 
-# Build the bundles for this OS (target/release/bundle: nsis on Windows, deb/rpm/appimage
-# on Linux, app/dmg on macOS) and the bare binary target/release/nahshot
+# Build the bundles for this OS (target/release/bundle: nsis on Windows, app/dmg on
+# macOS) and the bare binary target/release/nahshot
 build:
 	npm --prefix ui run tauri build
 
@@ -50,10 +50,6 @@ lint:
 # Install frontend dependencies
 install:
 	npm --prefix ui install
-
-# Install the system packages a Linux (Debian/Ubuntu) build needs
-linux-deps:
-	bash scripts/linux-deps.sh
 
 # Clean build artifacts
 clean:

@@ -1,11 +1,10 @@
-# Builds nahshot for Windows, macOS and Linux and publishes a GitHub release.
+# Builds nahshot for Windows and macOS and publishes a GitHub release.
 # Runs only when a version tag is pushed: use `make release` (scripts/release.sh).
 # Tag format: v0.1.0 (stable) or v0.1.0-beta.1 (prerelease).
 #
 # Assets (VERSION = the tag without its "v"):
 #   Windows  nahshot-VERSION-windows-amd64-setup.exe (+ .sig), nahshot-VERSION-windows-amd64.exe
 #   macOS    nahshot-VERSION-macos-universal.dmg, nahshot-VERSION-macos-universal.app.tar.gz (+ .sig)
-#   Linux    nahshot-VERSION-linux-amd64.AppImage (+ .sig), .deb, .rpm, nahshot-VERSION-linux-amd64.tar.gz
 #   latest.json, the in-app updater's manifest for every platform.
 name: Release
 
@@ -32,19 +31,10 @@ jobs:
             os: macos-latest
             # One app for Apple silicon and Intel.
             target: universal-apple-darwin
-          - name: Linux
-            # The oldest supported runner: the AppImage and binaries then run on
-            # every distribution with this glibc or newer.
-            os: ubuntu-22.04
-            target: ''
     runs-on: ${{ matrix.os }}
 
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install Linux dependencies
-        if: runner.os == 'Linux'
-        run: bash scripts/linux-deps.sh
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
@@ -132,27 +122,6 @@ jobs:
           cp $b/macos/nahshot.app.tar.gz.sig       "dist-release/$app.app.tar.gz.sig"
           ls -l dist-release
 
-      - name: Collect Linux assets
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          mkdir -p dist-release
-          b=target/release/bundle
-          pkg="nahshot-${VERSION}-linux-amd64"
-          cp $b/appimage/nahshot_*_amd64.AppImage     "dist-release/$pkg.AppImage"
-          cp $b/appimage/nahshot_*_amd64.AppImage.sig "dist-release/$pkg.AppImage.sig"
-          cp $b/deb/nahshot_*_amd64.deb               "dist-release/$pkg.deb"
-          cp $b/rpm/nahshot-*.x86_64.rpm              "dist-release/$pkg.rpm"
-          # deb/rpm are signed too by recent Tauri bundlers, so the updater can
-          # update those installs in place; ship the signatures when they exist.
-          for kind in deb rpm; do
-            sig=$(ls $b/$kind/*.$kind.sig 2>/dev/null | head -1 || true)
-            [ -z "$sig" ] || cp "$sig" "dist-release/$pkg.$kind.sig"
-          done
-          # Portable binary (needs WebKitGTK 4.1 and the tray library installed).
-          tar -czf "dist-release/$pkg.tar.gz" -C target/release nahshot
-          ls -l dist-release
-
       - name: Upload assets
         uses: actions/upload-artifact@v4
         with:
@@ -175,7 +144,7 @@ jobs:
 
       # What the in-app updater reads from releases/latest/download/latest.json.
       # The updater looks for "<os>-<arch>-<installer>" first and then "<os>-<arch>",
-      # so the Linux packages each get their own entry and plain linux is the AppImage.
+      # so each platform gets both keys.
       - name: Write updater manifest
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
@@ -183,22 +152,16 @@ jobs:
             const fs = require("fs");
             const [version, repo, tag] = process.argv.slice(1);
             const dir = "dist-release";
-            const entry = (file) => {
+            const required = (file) => {
               const sig = `${dir}/${file}.sig`;
-              if (!fs.existsSync(sig)) return null;
+              if (!fs.existsSync(sig)) throw new Error(`missing signature for ${file}`);
               return {
                 signature: fs.readFileSync(sig, "utf8").trim(),
                 url: `https://github.com/${repo}/releases/download/${tag}/${file}`,
               };
             };
-            const required = (file) => {
-              const e = entry(file);
-              if (!e) throw new Error(`missing signature for ${file}`);
-              return e;
-            };
             const windows = required(`nahshot-${version}-windows-amd64-setup.exe`);
             const mac = required(`nahshot-${version}-macos-universal.app.tar.gz`);
-            const appimage = required(`nahshot-${version}-linux-amd64.AppImage`);
             const platforms = {
               "windows-x86_64": windows,
               "windows-x86_64-nsis": windows,
@@ -206,13 +169,7 @@ jobs:
               "darwin-x86_64": mac,
               "darwin-aarch64-app": mac,
               "darwin-x86_64-app": mac,
-              "linux-x86_64": appimage,
-              "linux-x86_64-appimage": appimage,
             };
-            for (const kind of ["deb", "rpm"]) {
-              const e = entry(`nahshot-${version}-linux-amd64.${kind}`);
-              if (e) platforms[`linux-x86_64-${kind}`] = e;
-            }
             const manifest = {
               version,
               notes: `https://github.com/${repo}/releases/tag/${tag}`,
