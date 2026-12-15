@@ -1,39 +1,42 @@
-//! Native full-screen capture overlay spanning every monitor.
+//! The capture overlay: freezes the screen, lets the user select and annotate, and
+//! reports what they chose.
 //!
-//! A dedicated thread runs a winit event loop for the app's lifetime. Each capture
-//! grabs all monitors, shows one borderless topmost window per monitor and shares a
-//! single [`session::Session`] between them, so a selection can cross monitors. All
-//! coordinates are physical pixels of the virtual desktop.
+//! Windows and Linux (X11) run nahshot's own overlay on a winit event loop of its
+//! own thread ([`native`]). macOS cannot: winit wants the main thread there, and
+//! Tauri owns it. So on macOS a capture runs the system's interactive
+//! `screencapture` instead ([`macos`]), without nahshot's annotation tools.
 
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(not(target_os = "macos"))]
+mod native;
+#[cfg(not(target_os = "macos"))]
 mod paint;
+#[cfg(not(target_os = "macos"))]
 mod session;
+#[cfg(not(target_os = "macos"))]
 pub mod toolbar;
+#[cfg(not(target_os = "macos"))]
 mod window;
 
-use crate::font::Font;
-use crate::geom::PxRect;
-use crate::grab::grab_all;
-use crate::hotkey::{HotkeyConfig, Hotkeys};
-use crate::render::compose;
 use crate::CaptureError;
-use chrono::{Local, NaiveDateTime};
+use chrono::NaiveDateTime;
 use image::RgbaImage;
-use log::{error, info, warn};
-use session::{Key, Monitor, Outcome, Session};
+use log::error;
 use std::any::Any;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::rc::Rc;
-use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender};
-use std::time::{Duration, Instant};
-use window::{Context, MonitorWindow};
-use winit::application::ApplicationHandler;
-use winit::dpi::PhysicalSize;
-use winit::event::{ElementState, Ime, KeyEvent, MouseButton, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, DeviceEvents, EventLoop, EventLoopProxy};
-use winit::keyboard::{Key as WinitKey, ModifiersState, NamedKey};
-use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
-use winit::platform::windows::EventLoopBuilderExtWindows;
-use winit::window::WindowId;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::Duration;
+
+#[cfg(target_os = "macos")]
+pub use macos::{spawn_overlay, OverlayHandle};
+#[cfg(not(target_os = "macos"))]
+pub use native::{spawn_overlay, OverlayHandle};
+
+/// Runs a job on the process's main thread (Tauri's `run_on_main_thread`).
+///
+/// Only macOS uses it: its global hotkeys must be registered there.
+pub type MainThread = Box<dyn Fn(Box<dyn FnOnce() + Send>) + Send + Sync>;
 
 /// What the user chose to do with the capture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,325 +55,9 @@ pub struct CaptureResult {
     pub captured_at: NaiveDateTime,
 }
 
-/// Requests sent to the overlay thread.
-#[derive(Debug)]
-pub(crate) enum UserEvent {
-    Capture,
-    /// New triggers, and where to report whether they could be installed.
-    SetHotkeys(HotkeyConfig, SyncSender<Result<(), CaptureError>>),
-}
-
-/// How long [`OverlayHandle::set_hotkeys`] waits for the overlay thread's answer.
-const HOTKEY_REPLY_TIMEOUT: Duration = Duration::from_secs(2);
-
-/// Cloneable, `Send` handle to the overlay thread.
-#[derive(Clone)]
-pub struct OverlayHandle {
-    proxy: EventLoopProxy<UserEvent>,
-}
-
-impl OverlayHandle {
-    /// Freezes the screen and opens the overlay (ignored if it is already open).
-    pub fn trigger(&self) {
-        if self.proxy.send_event(UserEvent::Capture).is_err() {
-            error!("overlay thread is gone; capture request dropped");
-        }
-    }
-
-    /// Replaces the keys that open the overlay (none until the first call) and waits
-    /// for the outcome. If the alternative hotkey cannot be registered, the previous
-    /// one stays active and the error is returned.
-    pub fn set_hotkeys(&self, cfg: HotkeyConfig) -> Result<(), CaptureError> {
-        let (tx, rx) = sync_channel(1);
-        self.proxy
-            .send_event(UserEvent::SetHotkeys(cfg, tx))
-            .map_err(|_| CaptureError::Hotkey("overlay thread is gone".into()))?;
-        match rx.recv_timeout(HOTKEY_REPLY_TIMEOUT) {
-            Ok(result) => result,
-            Err(RecvTimeoutError::Timeout) => Err(CaptureError::Hotkey(
-                "overlay thread did not answer in time".into(),
-            )),
-            Err(RecvTimeoutError::Disconnected) => Err(CaptureError::Hotkey(
-                "overlay thread dropped the request".into(),
-            )),
-        }
-    }
-}
-
-/// Starts the overlay thread, which lives for the rest of the process.
-///
-/// `on_result` runs on that thread after each capture closes.
-///
-/// # Panics
-/// If the thread or its event loop cannot be created.
-pub fn spawn_overlay(on_result: impl Fn(CaptureResult) + Send + 'static) -> OverlayHandle {
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::Builder::new()
-        .name("nahshot-overlay".into())
-        .spawn(move || {
-            // DPI awareness (per-monitor v2) is set by winit here, before any grab.
-            let event_loop = EventLoop::<UserEvent>::with_user_event()
-                .with_any_thread(true)
-                .with_dpi_aware(true)
-                .build()
-                .expect("overlay event loop");
-            // Raw input is registered per process, and while any window of a process
-            // that registered it has focus, Windows skips that process's low-level
-            // keyboard hook: Print Screen would do nothing over our own windows.
-            // Nothing here reads device events, so turn them off.
-            event_loop.listen_device_events(DeviceEvents::Never);
-            tx.send(event_loop.create_proxy())
-                .expect("spawn_overlay is waiting");
-            let proxy = event_loop.create_proxy();
-            let hotkeys = Hotkeys::new(move || {
-                let _ = proxy.send_event(UserEvent::Capture);
-            });
-            let mut app = Overlay::new(Box::new(on_result), hotkeys);
-            if let Err(e) = event_loop.run_app(&mut app) {
-                error!("overlay event loop stopped: {e}");
-            }
-        })
-        .expect("spawn overlay thread");
-    OverlayHandle {
-        proxy: rx.recv().expect("overlay thread failed to start"),
-    }
-}
-
-/// The event-loop side: windows, context and the open session.
-struct Overlay {
-    on_result: Box<dyn Fn(CaptureResult)>,
-    hotkeys: Hotkeys,
-    font: Option<Rc<Font>>,
-    context: Option<Context>,
-    windows: Vec<MonitorWindow>,
-    session: Option<Session>,
-    modifiers: ModifiersState,
-    ime: bool,
-}
-
-impl Overlay {
-    fn new(on_result: Box<dyn Fn(CaptureResult)>, hotkeys: Hotkeys) -> Self {
-        let font = Font::system()
-            .inspect_err(|e| warn!("no system font, text tool disabled: {e}"))
-            .ok()
-            .map(Rc::new);
-        Overlay {
-            on_result,
-            hotkeys,
-            font,
-            context: None,
-            windows: Vec::new(),
-            session: None,
-            modifiers: ModifiersState::default(),
-            ime: false,
-        }
-    }
-
-    fn capture(&mut self, event_loop: &ActiveEventLoop) {
-        if self.session.is_some() {
-            return;
-        }
-        crate::toast::dismiss();
-        let started = Instant::now();
-        let captured_at = Local::now().naive_local();
-        let shots = match grab_all() {
-            Ok(s) if !s.is_empty() => s,
-            Ok(_) => return error!("capture failed: no monitors"),
-            Err(e) => return error!("capture failed: {e}"),
-        };
-        let desktop = compose(&shots);
-        let monitors: Vec<Monitor> = shots
-            .iter()
-            .map(|s| Monitor {
-                area: PxRect {
-                    x: s.origin.x,
-                    y: s.origin.y,
-                    w: s.image.width(),
-                    h: s.image.height(),
-                },
-                scale: s.scale,
-            })
-            .collect();
-        let ids: Vec<u32> = shots.iter().map(|s| s.id).collect();
-        drop(shots);
-
-        self.windows.retain(|w| ids.contains(&w.monitor));
-        for (&id, m) in ids.iter().zip(&monitors) {
-            match self.windows.iter_mut().find(|w| w.monitor == id) {
-                Some(w) => w.place(m.area),
-                None => match MonitorWindow::create(event_loop, id, m.area) {
-                    Ok(w) => self.windows.push(w),
-                    Err(e) => error!("overlay window for monitor {id}: {e}"),
-                },
-            }
-        }
-        let context = match &self.context {
-            Some(c) => c,
-            None => match Context::new(event_loop.owned_display_handle()) {
-                Ok(c) => self.context.insert(c),
-                Err(e) => return error!("softbuffer context: {e}"),
-            },
-        };
-        let mut session = Session::new(
-            desktop,
-            monitors,
-            self.font.clone(),
-            captured_at,
-            window::double_click_time(),
-        );
-        // A click before the first mouse move must still start a selection.
-        if let Some(p) = window::cursor_pos() {
-            session.moved(p);
-        }
-        // Every window is painted in full below; start damage tracking from that frame.
-        session.take_damage();
-        let mut shown = 0;
-        for w in &mut self.windows {
-            if let Err(e) = w.prepare(context, session.desktop()) {
-                error!("overlay surface: {e}");
-                continue;
-            }
-            w.window().set_cursor(session.cursor_icon());
-            w.show();
-            match w.present(&session.scene()) {
-                Ok(()) => shown += 1,
-                Err(e) => error!("overlay present: {e}"),
-            }
-        }
-        if shown == 0 {
-            self.windows.iter_mut().for_each(MonitorWindow::release);
-            return error!("capture failed: no overlay window could be shown");
-        }
-        info!("overlay_visible_ms={}", started.elapsed().as_millis());
-        if let Some(w) = self.windows.first() {
-            w.focus();
-        }
-        self.session = Some(session);
-    }
-
-    fn apply(&mut self, outcome: Outcome) {
-        match outcome {
-            Outcome::Nothing => {}
-            Outcome::Redraw => self.invalidate(),
-            Outcome::Finish(action) => self.finish(action),
-        }
-    }
-
-    /// Repaints only the windows touched by what changed.
-    fn invalidate(&mut self) {
-        let Some(session) = self.session.as_mut() else {
-            return;
-        };
-        if let Some(damage) = session.take_damage() {
-            for w in self
-                .windows
-                .iter()
-                .filter(|w| w.area.intersect(&damage).is_some())
-            {
-                w.request_redraw();
-            }
-        }
-        let editing = session.editing();
-        if editing != self.ime {
-            self.ime = editing;
-            self.windows
-                .iter()
-                .for_each(|w| w.window().set_ime_allowed(editing));
-        }
-    }
-
-    fn finish(&mut self, action: Action) {
-        let Some(session) = self.session.take() else {
-            return;
-        };
-        self.close_windows();
-        deliver(&*self.on_result, session.finish(action));
-    }
-
-    /// Hides every window and frees the capture's pixel buffers.
-    fn close_windows(&mut self) {
-        for w in &mut self.windows {
-            w.release();
-        }
-        if self.ime {
-            self.ime = false;
-            self.windows
-                .iter()
-                .for_each(|w| w.window().set_ime_allowed(false));
-        }
-    }
-
-    /// Runs `f`; a panic inside it is logged and aborts the open capture instead of
-    /// unwinding, which would kill the overlay thread and every future capture.
-    fn guarded(&mut self, what: &str, f: impl FnOnce(&mut Self)) {
-        if let Err(panic) = catch_unwind(AssertUnwindSafe(|| f(self))) {
-            error!(
-                "overlay {what} handler panicked, capture aborted: {}",
-                panic_message(&*panic)
-            );
-            self.session = None;
-            self.close_windows();
-        }
-    }
-
-    fn on_window_event(&mut self, id: WindowId, event: WindowEvent) {
-        let Some(idx) = self.windows.iter().position(|w| w.id() == id) else {
-            return;
-        };
-        if let WindowEvent::ScaleFactorChanged {
-            mut inner_size_writer,
-            ..
-        } = event
-        {
-            // Keep covering the monitor exactly, in physical pixels, whatever the DPI.
-            let area = self.windows[idx].area;
-            let _ = inner_size_writer.request_inner_size(PhysicalSize::new(area.w, area.h));
-            return;
-        }
-        if let WindowEvent::ModifiersChanged(m) = event {
-            self.modifiers = m.state();
-            return;
-        }
-        let Some(session) = self.session.as_mut() else {
-            return;
-        };
-        let outcome = match event {
-            WindowEvent::RedrawRequested => {
-                if let Err(e) = self.windows[idx].present(&session.scene()) {
-                    error!("overlay present: {e}");
-                }
-                Outcome::Nothing
-            }
-            WindowEvent::CursorMoved { position, .. } => {
-                let w = &self.windows[idx];
-                let outcome = session.moved(w.to_desktop(position));
-                w.window().set_cursor(session.cursor_icon());
-                outcome
-            }
-            WindowEvent::MouseInput {
-                state,
-                button: MouseButton::Left,
-                ..
-            } => match state {
-                ElementState::Pressed => session.pressed(),
-                ElementState::Released => session.released(),
-            },
-            WindowEvent::KeyboardInput { event, .. } => {
-                decode_key(&event, self.modifiers).map_or(Outcome::Nothing, |k| session.key(k))
-            }
-            WindowEvent::Ime(Ime::Commit(text)) if session.editing() => {
-                session.key(Key::Text(text))
-            }
-            WindowEvent::CloseRequested => Outcome::Finish(Action::Close),
-            _ => Outcome::Nothing,
-        };
-        self.apply(outcome);
-    }
-}
-
 /// Hands `result` to the caller's callback. A panic there is logged instead of
 /// unwinding, since it would kill the overlay thread and with it every future capture.
-fn deliver(on_result: &dyn Fn(CaptureResult), result: CaptureResult) {
+pub(crate) fn deliver(on_result: &dyn Fn(CaptureResult), result: CaptureResult) {
     if let Err(panic) = catch_unwind(AssertUnwindSafe(|| on_result(result))) {
         error!(
             "capture result handler panicked: {}",
@@ -380,7 +67,7 @@ fn deliver(on_result: &dyn Fn(CaptureResult), result: CaptureResult) {
 }
 
 /// The text of a panic payload, when it has one.
-fn panic_message(panic: &(dyn Any + Send)) -> String {
+pub(crate) fn panic_message(panic: &(dyn Any + Send)) -> String {
     panic
         .downcast_ref::<&str>()
         .map(|s| s.to_string())
@@ -388,56 +75,19 @@ fn panic_message(panic: &(dyn Any + Send)) -> String {
         .unwrap_or_else(|| "non-string panic payload".into())
 }
 
-/// Maps a key press to an overlay command.
-fn decode_key(event: &KeyEvent, modifiers: ModifiersState) -> Option<Key> {
-    if event.state != ElementState::Pressed {
-        return None;
-    }
-    match event.logical_key {
-        WinitKey::Named(NamedKey::Escape) => return Some(Key::Escape),
-        WinitKey::Named(NamedKey::Enter) => return Some(Key::Enter),
-        WinitKey::Named(NamedKey::Backspace) => return Some(Key::Backspace),
-        _ => {}
-    }
-    // AltGr arrives as Ctrl+Alt on Windows: treat it as typing, not a shortcut.
-    if modifiers.control_key() && !modifiers.alt_key() {
-        let WinitKey::Character(c) = event.key_without_modifiers() else {
-            return None;
-        };
-        return match c.to_lowercase().as_str() {
-            "c" => Some(Key::Copy),
-            "s" => Some(Key::SaveAs),
-            "z" => Some(Key::Undo),
-            _ => None,
-        };
-    }
-    let text = event.text.as_ref()?;
-    (!text.is_empty() && !text.chars().any(char::is_control)).then(|| Key::Text(text.to_string()))
-}
+/// How long `OverlayHandle::set_hotkeys` waits for the hotkeys' owner to answer.
+const HOTKEY_REPLY_TIMEOUT: Duration = Duration::from_secs(2);
 
-impl ApplicationHandler<UserEvent> for Overlay {
-    fn resumed(&mut self, _event_loop: &ActiveEventLoop) {}
-
-    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
-        self.guarded("request", |o| match event {
-            UserEvent::Capture => o.capture(event_loop),
-            UserEvent::SetHotkeys(cfg, reply) => {
-                // The caller may have stopped waiting; nothing to do then.
-                let _ = reply.send(o.hotkeys.apply(&cfg));
-            }
-        });
-    }
-
-    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        // The hotkey's hidden window lives on this thread, so its WM_HOTKEY was just
-        // dispatched by this loop; the event sits in global-hotkey's channel.
-        if self.hotkeys.poll() {
-            self.guarded("hotkey", |o| o.capture(event_loop));
-        }
-    }
-
-    fn window_event(&mut self, _event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
-        self.guarded("input", |o| o.on_window_event(id, event));
+/// Waits for the outcome of a hotkey change made on another thread.
+pub(crate) fn await_reply(rx: &Receiver<Result<(), CaptureError>>) -> Result<(), CaptureError> {
+    match rx.recv_timeout(HOTKEY_REPLY_TIMEOUT) {
+        Ok(result) => result,
+        Err(RecvTimeoutError::Timeout) => Err(CaptureError::Hotkey(
+            "overlay thread did not answer in time".into(),
+        )),
+        Err(RecvTimeoutError::Disconnected) => Err(CaptureError::Hotkey(
+            "overlay thread dropped the request".into(),
+        )),
     }
 }
 
@@ -464,37 +114,5 @@ mod tests {
         deliver(&handler, result());
         deliver(&handler, result());
         assert_eq!(calls.get(), 2);
-    }
-
-    fn session() -> Session {
-        let area = PxRect {
-            x: 0,
-            y: 0,
-            w: 4,
-            h: 4,
-        };
-        let desktop = crate::render::Desktop {
-            origin: crate::geom::PxPoint { x: 0, y: 0 },
-            image: RgbaImage::new(4, 4),
-        };
-        let monitors = vec![Monitor { area, scale: 1.0 }];
-        Session::new(
-            desktop,
-            monitors,
-            None,
-            NaiveDateTime::default(),
-            Duration::from_millis(500),
-        )
-    }
-
-    #[test]
-    fn panic_in_a_handler_aborts_the_capture_and_keeps_the_overlay_alive() {
-        let mut overlay = Overlay::new(Box::new(|_| {}), Hotkeys::new(|| {}));
-        overlay.session = Some(session());
-        overlay.guarded("test", |_| panic!("paint bug"));
-        assert!(overlay.session.is_none());
-        let mut ran = false;
-        overlay.guarded("test", |_| ran = true);
-        assert!(ran);
     }
 }

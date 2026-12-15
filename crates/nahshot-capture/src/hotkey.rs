@@ -1,11 +1,20 @@
-//! Capture triggers: the Print Screen keyboard hook and an alternative global hotkey.
+//! Capture triggers: Print Screen and an alternative global hotkey.
+//!
+//! On Windows, Print Screen is taken with a low-level keyboard hook, which beats the
+//! system's own use of the key. Elsewhere it is one more global hotkey: X11 grabs it
+//! unless the desktop already holds it (then registering fails and is reported), and
+//! on macOS it is the key with that code (F13 on extended keyboards).
 
+#[cfg(windows)]
 mod print_screen;
 
 use crate::CaptureError;
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
-use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+#[cfg(windows)]
+use global_hotkey::GlobalHotKeyEvent;
+use global_hotkey::{GlobalHotKeyManager, HotKeyState};
 use log::{error, info};
+#[cfg(windows)]
 use print_screen::PrintScreenHook;
 use std::sync::Arc;
 
@@ -18,12 +27,18 @@ pub struct HotkeyConfig {
     pub alt: Option<String>,
 }
 
-/// The installed capture triggers. Lives on the overlay thread: both the hook and
-/// the hotkey's hidden window deliver through that thread's message loop.
+/// The installed capture triggers. On Windows it lives on the overlay thread: both
+/// the hook and the hotkey's hidden window deliver through that thread's message
+/// loop. On macOS it is only touched on the main thread, as Carbon wants.
 pub(crate) struct Hotkeys {
     /// Called by the Print Screen hook; must only post work, never block.
+    #[cfg_attr(not(windows), allow(dead_code))]
     on_print_screen: Arc<dyn Fn() + Send + Sync>,
+    #[cfg(windows)]
     hook: Option<PrintScreenHook>,
+    /// Bare Print Screen, registered as a global hotkey (not on Windows).
+    #[cfg(not(windows))]
+    print_screen: Option<HotKey>,
     /// Created on first use, since it owns a hidden window.
     manager: Option<GlobalHotKeyManager>,
     alt: Option<HotKey>,
@@ -34,7 +49,10 @@ impl Hotkeys {
     pub(crate) fn new(on_print_screen: impl Fn() + Send + Sync + 'static) -> Self {
         Hotkeys {
             on_print_screen: Arc::new(on_print_screen),
+            #[cfg(windows)]
             hook: None,
+            #[cfg(not(windows))]
+            print_screen: None,
             manager: None,
             alt: None,
         }
@@ -45,19 +63,7 @@ impl Hotkeys {
     /// A trigger that cannot be installed is reported; an alternative hotkey that fails
     /// to register (or does not parse) leaves the previous one in place.
     pub(crate) fn apply(&mut self, cfg: &HotkeyConfig) -> Result<(), CaptureError> {
-        let mut result = Ok(());
-        if cfg.intercept_print_screen != self.hook.is_some() {
-            self.hook = None;
-            if cfg.intercept_print_screen {
-                match PrintScreenHook::install(Arc::clone(&self.on_print_screen)) {
-                    Ok(hook) => self.hook = Some(hook),
-                    Err(e) => {
-                        error!("print screen hook not installed: {e}");
-                        result = Err(CaptureError::Hotkey(format!("print screen hook: {e}")));
-                    }
-                }
-            }
-        }
+        let mut result = self.set_print_screen(cfg.intercept_print_screen);
         let wanted = match cfg.alt.as_deref().map(parse_accelerator).transpose() {
             Ok(wanted) => wanted,
             Err(e) => {
@@ -73,11 +79,83 @@ impl Hotkeys {
             }
         }
         info!(
-            "hotkeys: print_screen_hook={} alt={:?}",
-            self.hook.is_some(),
+            "hotkeys: print_screen={} alt={:?}",
+            self.print_screen_active(),
             self.alt.map(HotKey::into_string)
         );
         result
+    }
+
+    /// Installs or removes the Print Screen keyboard hook.
+    #[cfg(windows)]
+    fn set_print_screen(&mut self, on: bool) -> Result<(), CaptureError> {
+        if on == self.hook.is_some() {
+            return Ok(());
+        }
+        self.hook = None;
+        if !on {
+            return Ok(());
+        }
+        match PrintScreenHook::install(Arc::clone(&self.on_print_screen)) {
+            Ok(hook) => {
+                self.hook = Some(hook);
+                Ok(())
+            }
+            Err(e) => {
+                error!("print screen hook not installed: {e}");
+                Err(CaptureError::Hotkey(format!("print screen hook: {e}")))
+            }
+        }
+    }
+
+    /// Registers or unregisters bare Print Screen as a global hotkey.
+    #[cfg(not(windows))]
+    fn set_print_screen(&mut self, on: bool) -> Result<(), CaptureError> {
+        if on == self.print_screen.is_some() {
+            return Ok(());
+        }
+        if let Some(old) = self.print_screen.take() {
+            if let Some(manager) = &self.manager {
+                if let Err(e) = manager.unregister(old) {
+                    error!("unregistering Print Screen: {e}");
+                }
+            }
+            return Ok(());
+        }
+        let key = HotKey::new(None, Code::PrintScreen);
+        match self.manager()?.register(key) {
+            Ok(()) => {
+                self.print_screen = Some(key);
+                Ok(())
+            }
+            Err(e) => {
+                error!("print screen not registered: {e}");
+                Err(CaptureError::Hotkey(format!(
+                    "registering PrintScreen: {e}"
+                )))
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn print_screen_active(&self) -> bool {
+        self.hook.is_some()
+    }
+
+    #[cfg(not(windows))]
+    fn print_screen_active(&self) -> bool {
+        self.print_screen.is_some()
+    }
+
+    /// The hotkey manager, created on first use since it owns OS resources (a hidden
+    /// window on Windows, an X connection and thread on Linux).
+    fn manager(&mut self) -> Result<&GlobalHotKeyManager, CaptureError> {
+        if self.manager.is_none() {
+            let m = GlobalHotKeyManager::new()
+                .map_err(|e| CaptureError::Hotkey(format!("global hotkey manager: {e}")))?;
+            self.manager = Some(m);
+        }
+        Ok(self.manager.as_ref().expect("just created"))
     }
 
     /// Swaps the alternative hotkey; on failure the previous one is registered again.
@@ -89,13 +167,7 @@ impl Hotkeys {
             }
         }
         let Some(new) = wanted else { return Ok(()) };
-        let manager = match &self.manager {
-            Some(m) => m,
-            None => match GlobalHotKeyManager::new() {
-                Ok(m) => self.manager.insert(m),
-                Err(e) => return Err(CaptureError::Hotkey(format!("global hotkey manager: {e}"))),
-            },
-        };
+        let manager = self.manager()?;
         match manager.register(new) {
             Ok(()) => {
                 self.alt = Some(new);
@@ -117,13 +189,23 @@ impl Hotkeys {
     }
 
     /// Drains pending hotkey events; `true` if the alternative hotkey was pressed.
+    #[cfg(windows)]
     pub(crate) fn poll(&self) -> bool {
-        let id = self.alt.map(|h| h.id());
         GlobalHotKeyEvent::receiver()
             .try_iter()
-            .filter(|e| Some(e.id()) == id && e.state() == HotKeyState::Pressed)
+            .filter(|e| self.triggers(e.id(), e.state()))
             .count()
             > 0
+    }
+
+    /// Whether a hotkey event with this id and state should open the overlay.
+    pub(crate) fn triggers(&self, id: u32, state: HotKeyState) -> bool {
+        #[cfg(not(windows))]
+        let print_screen = self.print_screen.map(|h| h.id());
+        #[cfg(windows)]
+        let print_screen = None;
+        state == HotKeyState::Pressed
+            && (self.alt.map(|h| h.id()) == Some(id) || print_screen == Some(id))
     }
 }
 
@@ -215,6 +297,21 @@ mod tests {
     }
 
     #[test]
+    fn only_pressed_capture_hotkeys_trigger() {
+        let mut hotkeys = Hotkeys::new(|| {});
+        let alt = parse_accelerator("Ctrl+Shift+S").unwrap();
+        assert!(!hotkeys.triggers(alt.id(), HotKeyState::Pressed));
+        hotkeys.alt = Some(alt);
+        assert!(hotkeys.triggers(alt.id(), HotKeyState::Pressed));
+        assert!(!hotkeys.triggers(alt.id(), HotKeyState::Released));
+        let other = parse_accelerator("Ctrl+Shift+T").unwrap();
+        assert!(!hotkeys.triggers(other.id(), HotKeyState::Pressed));
+    }
+
+    #[test]
+    // Registers real hotkeys: needs a desktop session (an X display on Linux, the
+    // main thread's event loop on macOS), which CI runners outside Windows lack.
+    #[cfg_attr(not(windows), ignore = "needs a desktop session")]
     fn failed_registration_is_reported_and_keeps_the_previous_hotkey() {
         let cfg = |alt: &str| HotkeyConfig {
             intercept_print_screen: false,

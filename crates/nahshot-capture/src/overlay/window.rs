@@ -6,14 +6,16 @@ use crate::render::Desktop;
 use std::num::NonZeroU32;
 use std::rc::Rc;
 use std::time::Duration;
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::POINT;
+#[cfg(windows)]
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
+#[cfg(windows)]
 use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::error::OsError;
 use winit::event_loop::{ActiveEventLoop, OwnedDisplayHandle};
-use winit::platform::windows::WindowAttributesExtWindows;
-use winit::window::{Window, WindowId, WindowLevel};
+use winit::window::{Window, WindowAttributes, WindowId, WindowLevel};
 
 type Surface = softbuffer::Surface<OwnedDisplayHandle, Rc<Window>>;
 /// Softbuffer context shared by every overlay window.
@@ -44,10 +46,8 @@ impl MonitorWindow {
             .with_visible(false)
             .with_window_level(WindowLevel::AlwaysOnTop)
             .with_position(PhysicalPosition::new(area.x, area.y))
-            .with_inner_size(PhysicalSize::new(area.w, area.h))
-            .with_skip_taskbar(true)
-            .with_drag_and_drop(false)
-            .with_undecorated_shadow(false);
+            .with_inner_size(PhysicalSize::new(area.w, area.h));
+        let attrs = platform_attributes(event_loop, attrs, area);
         let window = Rc::new(event_loop.create_window(attrs)?);
         Ok(MonitorWindow {
             monitor,
@@ -77,8 +77,12 @@ impl MonitorWindow {
     }
 
     /// Re-applies the monitor's physical position and size (monitors may have moved).
-    pub fn place(&mut self, area: PxRect) {
+    pub fn place(&mut self, area: PxRect, event_loop: &ActiveEventLoop) {
         self.area = area;
+        #[cfg(not(windows))]
+        self.window.set_fullscreen(borderless_on(event_loop, area));
+        #[cfg(windows)]
+        let _ = event_loop;
         self.window
             .set_outer_position(PhysicalPosition::new(area.x, area.y));
         let _ = self
@@ -137,9 +141,56 @@ impl MonitorWindow {
     }
 }
 
+/// Windows: no taskbar button, no drop target, no shadow.
+#[cfg(windows)]
+fn platform_attributes(
+    _event_loop: &ActiveEventLoop,
+    attrs: WindowAttributes,
+    _area: PxRect,
+) -> WindowAttributes {
+    use winit::platform::windows::WindowAttributesExtWindows;
+    attrs
+        .with_skip_taskbar(true)
+        .with_drag_and_drop(false)
+        .with_undecorated_shadow(false)
+}
+
+/// X11: borderless full screen on the monitor, so the window manager puts it over
+/// panels and docks (a plain undecorated window may be kept below them).
+#[cfg(not(windows))]
+fn platform_attributes(
+    event_loop: &ActiveEventLoop,
+    attrs: WindowAttributes,
+    area: PxRect,
+) -> WindowAttributes {
+    use winit::platform::x11::WindowAttributesExtX11;
+    attrs
+        .with_name("nahshot", "nahshot-overlay")
+        .with_fullscreen(borderless_on(event_loop, area))
+}
+
+/// Borderless full screen on the monitor whose top-left corner is `area`'s; `None`
+/// (a plain window at that position) if winit knows no such monitor.
+#[cfg(not(windows))]
+fn borderless_on(event_loop: &ActiveEventLoop, area: PxRect) -> Option<winit::window::Fullscreen> {
+    let monitor = event_loop.available_monitors().find(|m| {
+        let p = m.position();
+        (p.x, p.y) == (area.x, area.y)
+    });
+    if monitor.is_none() {
+        log::warn!(
+            "no monitor at ({}, {}); overlay placed by position",
+            area.x,
+            area.y
+        );
+    }
+    monitor.map(|m| winit::window::Fullscreen::Borderless(Some(m)))
+}
+
 /// The pointer position in virtual-desktop physical pixels, if Windows reports one.
 ///
 /// The overlay thread is per-monitor DPI aware, so screen coordinates are physical.
+#[cfg(windows)]
 pub(crate) fn cursor_pos() -> Option<PxPoint> {
     let mut p = POINT { x: 0, y: 0 };
     // SAFETY: `p` is a valid, writable POINT for the duration of the call.
@@ -147,10 +198,24 @@ pub(crate) fn cursor_pos() -> Option<PxPoint> {
     ok.then_some(PxPoint { x: p.x, y: p.y })
 }
 
+/// No portable way to ask X11; the first pointer motion over the overlay (which
+/// X11 sends as soon as the window maps under the pointer) fills it in.
+#[cfg(not(windows))]
+pub(crate) fn cursor_pos() -> Option<PxPoint> {
+    None
+}
+
 /// The longest pause between the two clicks of a double-click (user setting).
+#[cfg(windows)]
 pub(crate) fn double_click_time() -> Duration {
     // SAFETY: no arguments; reads a per-user setting.
     Duration::from_millis(unsafe { GetDoubleClickTime() }.into())
+}
+
+/// GTK's default double-click time; desktops rarely change it.
+#[cfg(not(windows))]
+pub(crate) fn double_click_time() -> Duration {
+    Duration::from_millis(400)
 }
 
 fn non_zero(n: u32) -> NonZeroU32 {

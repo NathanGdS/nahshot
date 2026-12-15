@@ -1,6 +1,11 @@
-# Builds the Windows installer and publishes a GitHub release.
+# Builds nahshot for Windows and macOS and publishes a GitHub release.
 # Runs only when a version tag is pushed: use `make release` (scripts/release.sh).
 # Tag format: v0.1.0 (stable) or v0.1.0-beta.1 (prerelease).
+#
+# Assets (VERSION = the tag without its "v"):
+#   Windows  nahshot-VERSION-windows-amd64-setup.exe (+ .sig), nahshot-VERSION-windows-amd64.exe
+#   macOS    nahshot-VERSION-macos-universal.dmg, nahshot-VERSION-macos-universal.app.tar.gz (+ .sig)
+#   latest.json, the in-app updater's manifest for every platform.
 name: Release
 
 on:
@@ -13,15 +18,28 @@ permissions:
   contents: write
 
 jobs:
-  release:
-    name: Build installer and publish
-    runs-on: windows-latest
+  build:
+    name: Build (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
+            os: windows-latest
+            target: ''
+          - name: macOS
+            os: macos-latest
+            # One app for Apple silicon and Intel.
+            target: universal-apple-darwin
+    runs-on: ${{ matrix.os }}
 
     steps:
       - uses: actions/checkout@v4
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
 
       # A cache saved from a tag is only visible to that same tag, so saving it is
       # wasted time; restore whatever main left instead.
@@ -43,8 +61,8 @@ jobs:
 
       # The tag is the source of truth for the version. Windows version resources only
       # take numbers, so a prerelease (1.2.0-beta.1) is stamped as 1.2.0.
-      # Release builds also sign the installer for the in-app updater (.sig next to it);
-      # local builds don't, so they don't need the private key.
+      # Release builds also sign the bundles for the in-app updater (.sig next to
+      # them); local builds don't, so they don't need the private key.
       - name: Stamp version from tag
         shell: bash
         run: |
@@ -60,57 +78,113 @@ jobs:
           ' "$VERSION"
 
       # No test step here: scripts/release.sh only tags a main that is in sync with
-      # origin, and CI already ran fmt, clippy and every test on that exact commit.
-      # Re-running them in debug mode would double the release time.
+      # origin, and CI already ran fmt, clippy and every test, on every OS, on that
+      # exact commit. Re-running them in debug mode would double the release time.
 
       # TAURI_SIGNING_PRIVATE_KEY is the minisign key whose public half is in
       # tauri.conf.json (plugins.updater.pubkey); the key has no password.
-      - name: Build installer
+      # The bundle targets per OS come from tauri.<os>.conf.json.
+      - name: Build bundles
         shell: bash
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
+          TARGET: ${{ matrix.target }}
         run: |
           [ -n "$TAURI_SIGNING_PRIVATE_KEY" ] || { echo "::error::secret TAURI_SIGNING_PRIVATE_KEY is not set"; exit 1; }
-          npm --prefix ui run tauri build
-          mkdir -p dist-release
-          setup="nahshot-${VERSION}-windows-amd64-setup.exe"
-          cp target/release/nahshot.exe                           "dist-release/nahshot-${VERSION}-windows-amd64.exe"
-          cp target/release/bundle/nsis/nahshot_*_x64-setup.exe     "dist-release/$setup"
-          cp target/release/bundle/nsis/nahshot_*_x64-setup.exe.sig "dist-release/$setup.sig"
-          ls -l dist-release
+          if [ -n "$TARGET" ]; then
+            npm --prefix ui run tauri build -- --target "$TARGET"
+          else
+            npm --prefix ui run tauri build
+          fi
 
-      # What the in-app updater reads from releases/latest/download/latest.json.
-      - name: Write updater manifest
+      - name: Collect Windows assets
+        if: runner.os == 'Windows'
         shell: bash
         run: |
+          mkdir -p dist-release
+          b=target/release/bundle
+          setup="nahshot-${VERSION}-windows-amd64-setup.exe"
+          cp target/release/nahshot.exe        "dist-release/nahshot-${VERSION}-windows-amd64.exe"
+          cp $b/nsis/nahshot_*_x64-setup.exe     "dist-release/$setup"
+          cp $b/nsis/nahshot_*_x64-setup.exe.sig "dist-release/$setup.sig"
+          ls -l dist-release
+
+      - name: Collect macOS assets
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          mkdir -p dist-release
+          b="target/${{ matrix.target }}/release/bundle"
+          app="nahshot-${VERSION}-macos-universal"
+          cp $b/dmg/nahshot_*_universal.dmg       "dist-release/$app.dmg"
+          cp $b/macos/nahshot.app.tar.gz           "dist-release/$app.app.tar.gz"
+          cp $b/macos/nahshot.app.tar.gz.sig       "dist-release/$app.app.tar.gz.sig"
+          ls -l dist-release
+
+      - name: Upload assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.name }}
+          path: dist-release/*
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    name: Publish release
+    needs: build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download every platform's assets
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-release
+          merge-multiple: true
+
+      # What the in-app updater reads from releases/latest/download/latest.json.
+      # The updater looks for "<os>-<arch>-<installer>" first and then "<os>-<arch>",
+      # so each platform gets both keys.
+      - name: Write updater manifest
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
           node -e '
             const fs = require("fs");
             const [version, repo, tag] = process.argv.slice(1);
-            const setup = `nahshot-${version}-windows-amd64-setup.exe`;
+            const dir = "dist-release";
+            const required = (file) => {
+              const sig = `${dir}/${file}.sig`;
+              if (!fs.existsSync(sig)) throw new Error(`missing signature for ${file}`);
+              return {
+                signature: fs.readFileSync(sig, "utf8").trim(),
+                url: `https://github.com/${repo}/releases/download/${tag}/${file}`,
+              };
+            };
+            const windows = required(`nahshot-${version}-windows-amd64-setup.exe`);
+            const mac = required(`nahshot-${version}-macos-universal.app.tar.gz`);
+            const platforms = {
+              "windows-x86_64": windows,
+              "windows-x86_64-nsis": windows,
+              "darwin-aarch64": mac,
+              "darwin-x86_64": mac,
+              "darwin-aarch64-app": mac,
+              "darwin-x86_64-app": mac,
+            };
             const manifest = {
               version,
               notes: `https://github.com/${repo}/releases/tag/${tag}`,
               pub_date: new Date().toISOString(),
-              platforms: {
-                "windows-x86_64": {
-                  signature: fs.readFileSync(`dist-release/${setup}.sig`, "utf8").trim(),
-                  url: `https://github.com/${repo}/releases/download/${tag}/${setup}`,
-                },
-              },
+              platforms,
             };
-            fs.writeFileSync("dist-release/latest.json", JSON.stringify(manifest, null, 2));
+            fs.writeFileSync(`${dir}/latest.json`, JSON.stringify(manifest, null, 2));
           ' "$VERSION" "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME"
           cat dist-release/latest.json
+          ls -l dist-release
 
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          files: |
-            dist-release/nahshot-${{ env.VERSION }}-windows-amd64-setup.exe
-            dist-release/nahshot-${{ env.VERSION }}-windows-amd64.exe
-            dist-release/nahshot-${{ env.VERSION }}-windows-amd64-setup.exe.sig
-            dist-release/latest.json
+          files: dist-release/*
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-') }}
           fail_on_unmatched_files: true

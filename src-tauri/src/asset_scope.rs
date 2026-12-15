@@ -43,29 +43,32 @@ pub fn dirs_outside<'a>(root: &Path, paths: impl IntoIterator<Item = &'a Path>) 
 mod tests {
     use super::*;
 
+    /// `rel` under a drive root (Windows) or the file system root.
+    fn p(rel: &str) -> PathBuf {
+        let base = if cfg!(windows) { r"D:\" } else { "/" };
+        rel.split('/')
+            .fold(PathBuf::from(base), |acc, c| acc.join(c))
+    }
+
     #[test]
     fn dirs_outside_root_are_distinct_parents() {
-        let root = Path::new(r"D:\novo");
+        let root = p("novo");
         let paths = [
-            Path::new(r"D:\novo\2026-11\a.png"),
-            Path::new(r"D:\velho\2026-11\b.png"),
-            Path::new(r"D:\velho\2026-11\c.png"),
-            Path::new(r"D:\velho\Albums\Bugs\d.png"),
-            Path::new(r"D:\novo-irmao\e.png"),
+            p("novo/2026-11/a.png"),
+            p("velho/2026-11/b.png"),
+            p("velho/2026-11/c.png"),
+            p("velho/Albums/Bugs/d.png"),
+            p("novo-irmao/e.png"),
         ];
         assert_eq!(
-            dirs_outside(root, paths),
-            vec![
-                PathBuf::from(r"D:\novo-irmao"),
-                PathBuf::from(r"D:\velho\2026-11"),
-                PathBuf::from(r"D:\velho\Albums\Bugs"),
-            ]
+            dirs_outside(&root, paths.iter().map(PathBuf::as_path)),
+            vec![p("novo-irmao"), p("velho/2026-11"), p("velho/Albums/Bugs")]
         );
     }
 
     #[test]
     fn nothing_outside_when_all_under_root() {
-        let root = Path::new(r"C:\p");
-        assert!(dirs_outside(root, [Path::new(r"C:\p\x\a.png")]).is_empty());
+        let root = p("p");
+        assert!(dirs_outside(&root, [p("p/x/a.png").as_path()]).is_empty());
     }
 }

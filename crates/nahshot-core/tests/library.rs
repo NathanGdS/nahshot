@@ -362,6 +362,7 @@ fn relocate_without_move_keeps_old_prints_visible() {
 }
 
 #[test]
+#[cfg(windows)]
 fn relocate_counts_failures_without_aborting() {
     use std::os::windows::fs::OpenOptionsExt;
 
@@ -379,6 +380,47 @@ fn relocate_counts_failures_without_aborting() {
 
     let new_root = d.path().join("new");
     let report = lib.relocate(new_root.clone(), true).unwrap();
+    assert_eq!(report.moved, 1);
+    assert_eq!(report.failed, vec![locked.path.clone()]);
+    assert_eq!(lib.get(locked.id).unwrap().path, locked.path);
+    assert!(locked.path.exists());
+    let free = lib.get(free.id).unwrap();
+    assert!(free.path.starts_with(&new_root) && free.path.exists());
+    // No half-moved copy or placeholder is left behind.
+    assert!(!new_root.join("2026-11").join(&locked.file_name).exists());
+}
+
+/// Unix has no exclusive opens: a folder without write permission is what keeps a
+/// print from being moved (or deleted) there.
+#[test]
+#[cfg(unix)]
+fn relocate_counts_failures_without_aborting() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (d, mut lib) = lib();
+    let locked = lib.import_capture(&png(), t0()).unwrap();
+    let free = lib
+        .import_capture(&png(), t("2026-12-05 09:00:00"))
+        .unwrap();
+    let locked_dir = locked.path.parent().unwrap().to_path_buf();
+    assert_ne!(Some(locked_dir.as_path()), free.path.parent());
+    let set_mode = |mode| {
+        std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    set_mode(0o555);
+    // Root ignores permissions, so the test would prove nothing there.
+    let probe = locked_dir.join(".probe");
+    if std::fs::write(&probe, "").is_ok() {
+        let _ = std::fs::remove_file(&probe);
+        set_mode(0o755);
+        eprintln!("skipped: running as root, permissions are not enforced");
+        return;
+    }
+
+    let new_root = d.path().join("new");
+    let report = lib.relocate(new_root.clone(), true);
+    set_mode(0o755);
+    let report = report.unwrap();
     assert_eq!(report.moved, 1);
     assert_eq!(report.failed, vec![locked.path.clone()]);
     assert_eq!(lib.get(locked.id).unwrap().path, locked.path);

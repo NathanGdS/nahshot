@@ -135,9 +135,24 @@ fn sync_does_not_readd_file_whose_path_differs_only_in_case() {
         .unwrap();
     let p = lib.import_capture(&png(), at).unwrap();
     let upper = p.path.with_file_name("2026-11-04_10-00-00.PNG");
+    // Windows and macOS folders ignore case; most Linux ones do not.
+    let fs_ignores_case = upper.exists();
     std::fs::rename(&p.path, &upper).unwrap();
+    let expected = if fs_ignores_case {
+        // Same file: nothing to do.
+        SyncReport::default()
+    } else {
+        // A real rename: the print follows its file instead of being added twice.
+        SyncReport {
+            restored: 1,
+            ..SyncReport::default()
+        }
+    };
+    assert_eq!(lib.sync().unwrap(), expected);
+    let all = lib.query(&Query::default()).unwrap();
+    assert_eq!(all.len(), 1);
+    assert!(all[0].path.exists());
     assert_eq!(lib.sync().unwrap(), SyncReport::default());
-    assert_eq!(lib.query(&Query::default()).unwrap().len(), 1);
 }
 
 #[test]

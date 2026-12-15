@@ -1,4 +1,7 @@
 //! Pure toast logic: texts, colors, placement and the animation timeline.
+//!
+//! Only Windows draws the toast; elsewhere only the texts are used.
+#![cfg_attr(not(windows), allow(dead_code))]
 
 use crate::geom::PxRect;
 use nahshot_i18n::t;

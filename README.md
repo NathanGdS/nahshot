@@ -1,8 +1,8 @@
 # nahshot
 
-> A lightweight Lightshot-style screenshot tool for Windows, where every capture lands in an organized gallery. Rust + Tauri v2.
+> A lightweight Lightshot-style screenshot tool for Windows and macOS, where every capture lands in an organized gallery. Rust + Tauri v2.
 
-nahshot is a Windows screenshot app in the spirit of Lightshot: press Print Screen, select an area, annotate, then copy or save. The difference is that **no screenshot is ever lost**. Every confirmed capture is saved as a plain PNG in a folder organized by month and shows up in a gallery where you can browse by date, search, and organize with albums, tags and favorites. Organizing is optional: if you never touch anything, everything is still reachable by date. And it has to stay light, otherwise we'd just go back to Lightshot. That's why the capture overlay is native and the gallery only exists while it's open.
+nahshot is a screenshot app in the spirit of Lightshot: press Print Screen, select an area, annotate, then copy or save. The difference is that **no screenshot is ever lost**. Every confirmed capture is saved as a plain PNG in a folder organized by month and shows up in a gallery where you can browse by date, search, and organize with albums, tags and favorites. Organizing is optional: if you never touch anything, everything is still reachable by date. And it has to stay light, otherwise we'd just go back to Lightshot. That's why the capture overlay is native and the gallery only exists while it's open.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/media/gallery-dark.png">
@@ -11,9 +11,17 @@ nahshot is a Windows screenshot app in the spirit of Lightshot: press Print Scre
 
 ## Download
 
-Grab the latest installer (`nahshot-<version>-windows-amd64-setup.exe`) or the standalone `.exe` from the [Releases](https://github.com/NathanGdS/nahshot/releases/latest) page. After that, nahshot keeps itself up to date (see [Auto-update](#auto-update)).
+Grab the file for your system from the [Releases](https://github.com/NathanGdS/nahshot/releases/latest) page. After that, nahshot keeps itself up to date (see [Auto-update](#auto-update)).
 
-Requirements: Windows 10/11 64-bit with the WebView2 Runtime (bundled with Windows 11 and up-to-date Windows 10). No admin rights needed. The app interface is currently in Portuguese.
+| System | File | Requirements |
+|---|---|---|
+| Windows | `nahshot-<version>-windows-amd64-setup.exe` (or the standalone `.exe`) | Windows 10/11 64-bit with the WebView2 Runtime (bundled with Windows 11 and up-to-date Windows 10). No admin rights needed. |
+| macOS | `nahshot-<version>-macos-universal.dmg` (Apple silicon and Intel) | macOS 10.15+. The app is not signed by Apple: the first time, right-click it → Open (or run `xattr -dr com.apple.quarantine /Applications/nahshot.app`). Allow *Screen Recording* when asked. |
+
+### Platform differences
+
+- **Windows** has everything below.
+- **macOS** captures with the system's own selection (`screencapture -i`: drag a region, Space for a window, Esc to cancel): no annotation tools, and the capture is copied and saved to the gallery. nahshot lives in the menu bar. The "saved" toast is a system notification.
 
 ## Features
 
@@ -45,7 +53,7 @@ Requirements: Windows 10/11 64-bit with the WebView2 Runtime (bundled with Windo
 
 On startup (release builds only) nahshot checks in the background for a new stable version. If one exists, it asks *Update now / Later*; on accept, it downloads the installer, closes, installs and reopens. You can also check manually in **Settings → Updates**.
 
-Under the hood it uses `tauri-plugin-updater`: the app reads `latest.json` from the latest GitHub release, downloads the NSIS installer and verifies its minisign signature against the public key in `tauri.conf.json` before installing. Prereleases are never offered. Network failures only go to the log.
+Under the hood it uses `tauri-plugin-updater`: the app reads `latest.json` from the latest GitHub release, downloads the installer for its platform (NSIS on Windows, the `.app.tar.gz` on macOS) and verifies its minisign signature against the public key in `tauri.conf.json` before installing. Prereleases are never offered. Network failures only go to the log.
 
 > v0.1.0 has no updater: if you have it, install the next version manually once.
 
@@ -56,7 +64,7 @@ A Cargo workspace with four crates:
 | Crate | Role |
 |---|---|
 | `crates/nahshot-core` | UI-free domain: file names, screenshot library (PNG + SQLite via `rusqlite`), albums as folders, folder sync, file watcher (`notify`), thumbnail cache and screenshots-folder relocation. |
-| `crates/nahshot-capture` | Native capture: grabs the monitors (`xcap`), draws the selection and annotation overlay (`winit` + `softbuffer` + `tiny-skia`, text via `fontdue`), global hotkey and a low-level keyboard hook for Print Screen. |
+| `crates/nahshot-capture` | Native capture: grabs the monitors (`xcap`), draws the selection and annotation overlay (`winit` + `softbuffer` + `tiny-skia`, text via `fontdue`), global hotkey and a low-level keyboard hook for Print Screen (Windows). On macOS it drives `screencapture -i` instead. |
 | `crates/nahshot-i18n` | The app's texts: embeds `locales/{en,pt,es}.json` (shared with the web UI), keeps the current language and detects the Windows one. |
 | `src-tauri` (package `nahshot`) | The Tauri v2 app: tray, settings, capture flow (PNG → library → clipboard / Save as), gallery commands, updater and windows. |
 
@@ -90,14 +98,17 @@ The script exits with code 1 if private bytes exceed 30 MB. To see latency, run 
 
 ## Building
 
-Prerequisites: Windows 10/11 64-bit, stable Rust (MSVC toolchain), Node.js and the WebView2 Runtime.
+Prerequisites: stable Rust, Node.js, and per system:
+
+- **Windows** 10/11 64-bit: the MSVC toolchain and the WebView2 Runtime.
+- **macOS**: the Xcode command line tools (`xcode-select --install`).
 
 ```powershell
 npm --prefix ui install
 npm --prefix ui run tauri build    # same as `cargo tauri build`
 ```
 
-The installer lands in `target\release\bundle\nsis\` and the executable in `target\release\nahshot.exe`. For development: `npm --prefix ui run tauri dev`.
+The bundles land in `target/release/bundle/`: `nsis/` on Windows (plus `target\release\nahshot.exe`), `macos/` and `dmg/` on macOS. The targets per system come from `src-tauri/tauri.<os>.conf.json`. For a universal macOS build: `rustup target add aarch64-apple-darwin x86_64-apple-darwin`, then `npm --prefix ui run tauri build -- --target universal-apple-darwin`. For development: `npm --prefix ui run tauri dev`.
 
 Tests:
 
@@ -121,11 +132,15 @@ make release            # next patch (e.g. v0.1.0 → v0.1.1)
 make release V=minor    # or V=major, V=1.2.0, V=1.2.0-beta.1
 ```
 
-[`scripts/release.sh`](scripts/release.sh) checks the branch, pending changes and whether `main` is in sync with origin, shows the next tag and asks for confirmation (`--dry-run` only shows it). Pushing a `v*` tag triggers [`release.yml`](.github/workflows/release.yml), which builds the NSIS installer (tests already ran on `main`'s CI), signs it with the `TAURI_SIGNING_PRIVATE_KEY` secret, and publishes a GitHub release with `nahshot-<version>-windows-amd64-setup.exe`, its `.sig`, `latest.json` and the standalone `.exe`. Tags with a suffix (`-beta.1`) are published as prereleases and are not offered by the updater.
+[`scripts/release.sh`](scripts/release.sh) checks the branch, pending changes and whether `main` is in sync with origin, shows the next tag and asks for confirmation (`--dry-run` only shows it). Pushing a `v*` tag triggers [`release.yml`](.github/workflows/release.yml), which builds Windows and macOS (universal) in parallel (tests already ran on `main`'s CI, on both), signs the updater bundles with the `TAURI_SIGNING_PRIVATE_KEY` secret, and publishes a GitHub release with every installer, their `.sig` files and a `latest.json` covering all platforms:
+
+- Windows: `nahshot-<version>-windows-amd64-setup.exe` and the standalone `nahshot-<version>-windows-amd64.exe`
+- macOS: `nahshot-<version>-macos-universal.dmg` and `.app.tar.gz` (the updater's)
+ Tags with a suffix (`-beta.1`) are published as prereleases and are not offered by the updater.
 
 ## Where screenshots live
 
-By default in `%USERPROFILE%\Pictures\nahshot` (follows the Windows Pictures folder, including when it's on OneDrive), configurable:
+By default in the Pictures folder: `%USERPROFILE%\Pictures\nahshot` on Windows (including when it's on OneDrive), `~/Pictures/nahshot` on macOS. Configurable:
 
 ```
 nahshot\
@@ -141,7 +156,7 @@ nahshot\
 
 - They're regular PNGs, openable from Explorer even without the app. Uninstalling nahshot deletes nothing.
 - An album is a subfolder of `Álbuns\`. A folder created there in Explorer becomes an album.
-- Tags, favorites and capture dates live in a SQLite database in `%LOCALAPPDATA%\dev.nathangds.nahshot\`, alongside the thumbnail cache. Settings live in `%APPDATA%\dev.nathangds.nahshot\settings.json`.
+- Tags, favorites and capture dates live in a SQLite database in `%LOCALAPPDATA%\dev.nathangds.nahshot\` (`~/Library/Application Support/dev.nathangds.nahshot/` on macOS), alongside the thumbnail cache. Settings live in `%APPDATA%\dev.nathangds.nahshot\settings.json` (macOS: same folder as the database).
 
 ## Roadmap
 

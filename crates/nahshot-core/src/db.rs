@@ -123,8 +123,10 @@ impl Db {
         match same_path {
             Some((id, false)) => return Ok((PrintId(id), Registration::Known)),
             Some((id, true)) => {
-                // No present row has this path (it would have come first).
-                self.mark_present(PrintId(id))?;
+                // No present row has this path (it would have come first). The match
+                // ignores case, so keep the spelling found on disk: on a case-sensitive
+                // file system (Linux) a case-only rename is another path.
+                self.mark_present_at(PrintId(id), &text)?;
                 return Ok((PrintId(id), Registration::Restored));
             }
             None => {}
@@ -207,11 +209,11 @@ impl Db {
         Ok(n > 0)
     }
 
-    /// Shows a print marked missing again.
-    fn mark_present(&self, id: PrintId) -> Result<()> {
+    /// Shows a print marked missing again, at `path` as spelled on disk.
+    fn mark_present_at(&self, id: PrintId, path: &str) -> Result<()> {
         let n = self.conn.execute(
-            "UPDATE prints SET missing_since = NULL WHERE id = ?1",
-            [id.0],
+            "UPDATE prints SET path = ?1, missing_since = NULL WHERE id = ?2",
+            params![path, id.0],
         )?;
         Self::expect_one(n, id)
     }
@@ -679,6 +681,15 @@ mod tests {
         assert_eq!(user_version(&file), 3);
     }
 
+    /// `p` (written Windows-style) as a real path of this OS, so file names parse.
+    fn win_path(p: &str) -> PathBuf {
+        if cfg!(windows) {
+            PathBuf::from(p)
+        } else {
+            PathBuf::from(p.trim_start_matches("C:").replace('\\', "/"))
+        }
+    }
+
     fn t(h: u32) -> NaiveDateTime {
         NaiveDate::from_ymd_opt(2026, 2, 1)
             .unwrap()
@@ -689,23 +700,23 @@ mod tests {
     #[test]
     fn several_twins_restore_the_most_recently_missing() {
         let db = Db::open_in_memory().unwrap();
-        let a = db.insert(Path::new(r"C:\r\a\n.png"), t0()).unwrap();
-        let b = db.insert(Path::new(r"C:\r\b\n.png"), t0()).unwrap();
-        let c = db.insert(Path::new(r"C:\r\c\n.png"), t0()).unwrap();
+        let a = db.insert(&win_path(r"C:\r\a\n.png"), t0()).unwrap();
+        let b = db.insert(&win_path(r"C:\r\b\n.png"), t0()).unwrap();
+        let c = db.insert(&win_path(r"C:\r\c\n.png"), t0()).unwrap();
         db.mark_missing(a, t(1)).unwrap();
         db.mark_missing(b, t(3)).unwrap();
         db.mark_missing(c, t(2)).unwrap();
-        let (id, how) = db.register(Path::new(r"C:\r\d\n.png"), t0()).unwrap();
+        let (id, how) = db.register(&win_path(r"C:\r\d\n.png"), t0()).unwrap();
         assert_eq!((id, how), (b, Registration::Restored));
-        assert_eq!(db.get(b).unwrap().path, PathBuf::from(r"C:\r\d\n.png"));
+        assert_eq!(db.get(b).unwrap().path, win_path(r"C:\r\d\n.png"));
     }
 
     #[test]
     fn twin_file_names_match_ignoring_case() {
         let db = Db::open_in_memory().unwrap();
-        let a = db.insert(Path::new(r"C:\r\a\Ção.png"), t0()).unwrap();
+        let a = db.insert(&win_path(r"C:\r\a\Ção.png"), t0()).unwrap();
         db.mark_missing(a, t(1)).unwrap();
-        let (id, how) = db.register(Path::new(r"C:\r\b\çÃO.PNG"), t0()).unwrap();
+        let (id, how) = db.register(&win_path(r"C:\r\b\çÃO.PNG"), t0()).unwrap();
         assert_eq!((id, how), (a, Registration::Restored));
     }
 

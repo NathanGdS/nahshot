@@ -238,13 +238,18 @@ pub fn revert_side_effects_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
     use std::cell::RefCell;
 
+    #[cfg(windows)]
     const TEST_ROOT: &str = r"Software\nahshot-app-test";
+    #[cfg(windows)]
     const TEST_KEY: &str = r"Software\nahshot-app-test\Keyboard";
 
     /// Deletes `HKCU\<root>` even when an assertion fails.
+    #[cfg(windows)]
     struct Cleanup(&'static str);
+    #[cfg(windows)]
     impl Drop for Cleanup {
         fn drop(&mut self) {
             use windows_sys::Win32::System::Registry::{RegDeleteTreeW, HKEY_CURRENT_USER};
@@ -267,6 +272,8 @@ mod tests {
     }
 
     #[test]
+    // Reads and writes the real registry.
+    #[cfg(windows)]
     fn print_screen_default_restores_previous_value() {
         let _cleanup = Cleanup(TEST_ROOT);
         for initial in [Some(1), None] {
@@ -376,6 +383,8 @@ mod tests {
     }
 
     #[test]
+    // Reads and writes the real registry.
+    #[cfg(windows)]
     fn failed_save_keeps_live_settings_and_restores_registry() {
         const ROOT: &str = r"Software\nahshot-app-test-commit";
         const KEY: &str = r"Software\nahshot-app-test-commit\Keyboard";

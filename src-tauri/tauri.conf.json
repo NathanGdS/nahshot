@@ -40,6 +40,9 @@
   },
   "bundle": {
     "active": true,
+    "category": "Utility",
+    "shortDescription": "Lightshot-style screenshot tool with an organized gallery",
+    "longDescription": "Press Print Screen, select an area, annotate, then copy or save. Every capture lands as a plain PNG in a gallery organized by month, with albums, tags and favorites.",
     "targets": [
       "nsis"
     ],

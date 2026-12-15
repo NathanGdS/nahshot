@@ -5,17 +5,20 @@
 GIT_BASH := $(wildcard C:/Program?Files/Git/bin/bash.exe)
 BASH := $(if $(GIT_BASH),"$(GIT_BASH)",bash)
 
+EXE := $(if $(filter Windows_NT,$(OS)),.exe,)
+
 # Start development mode (hot-reload)
 dev:
 	npm --prefix ui run tauri dev
 
-# Build the installer (target/release/bundle/nsis) and target/release/nahshot.exe
+# Build the bundles for this OS (target/release/bundle: nsis on Windows, app/dmg on
+# macOS) and the bare binary target/release/nahshot
 build:
 	npm --prefix ui run tauri build
 
 # Build and open the app
 run: build
-	./target/release/nahshot.exe
+	./target/release/nahshot$(EXE)
 
 # Run all tests
 test: test-frontend test-rust test-scripts
