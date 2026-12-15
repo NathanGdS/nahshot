@@ -1,8 +1,13 @@
 //! HKCU registry values nahshot uses: the "Print Screen opens Snipping Tool" toggle
 //! and the Windows light/dark app theme.
+//!
+//! Other systems have neither: there the toggle reads as absent, writes do nothing
+//! and the theme is light.
 
 use std::io;
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, WIN32_ERROR};
+#[cfg(windows)]
 use windows_sys::Win32::System::Registry::{
     RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_DWORD,
     RRF_RT_REG_DWORD,
@@ -33,6 +38,7 @@ pub fn read_snipping(key_path: &str) -> io::Result<Option<u32>> {
 }
 
 /// Reads the DWORD `value_name` under `HKCU\<key_path>`; `None` if absent.
+#[cfg(windows)]
 fn read_dword(key_path: &str, value_name: &str) -> io::Result<Option<u32>> {
     let (key, value) = (wide(key_path), wide(value_name));
     let mut data = 0u32;
@@ -57,7 +63,14 @@ fn read_dword(key_path: &str, value_name: &str) -> io::Result<Option<u32>> {
     }
 }
 
+/// No registry here: every value is absent.
+#[cfg(not(windows))]
+fn read_dword(_key_path: &str, _value_name: &str) -> io::Result<Option<u32>> {
+    Ok(None)
+}
+
 /// Writes [`SNIP_VALUE`] under `HKCU\<key_path>`, creating the key; `None` deletes the value.
+#[cfg(windows)]
 pub fn write_snipping(key_path: &str, v: Option<u32>) -> io::Result<()> {
     let (key, value) = (wide(key_path), wide(SNIP_VALUE));
     // SAFETY: both strings are NUL-terminated and outlive the calls; `data` is a
@@ -82,11 +95,19 @@ pub fn write_snipping(key_path: &str, v: Option<u32>) -> io::Result<()> {
     }
 }
 
+/// No registry here: nothing to write.
+#[cfg(not(windows))]
+pub fn write_snipping(_key_path: &str, _v: Option<u32>) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(windows)]
 fn os_error(code: WIN32_ERROR) -> io::Error {
     io::Error::from_raw_os_error(code as i32)
 }
 
 /// NUL-terminated UTF-16 for Win32 `PCWSTR` arguments.
+#[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -95,11 +116,15 @@ fn wide(s: &str) -> Vec<u16> {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     const TEST_ROOT: &str = r"Software\nahshot-test";
+    #[cfg(windows)]
     const TEST_KEY: &str = r"Software\nahshot-test\Keyboard";
 
     /// Deletes `HKCU\Software\nahshot-test` even when an assertion fails.
+    #[cfg(windows)]
     struct Cleanup;
+    #[cfg(windows)]
     impl Drop for Cleanup {
         fn drop(&mut self) {
             let root = wide(TEST_ROOT);
@@ -121,6 +146,16 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(windows))]
+    fn without_a_registry_values_are_absent_and_writes_succeed() {
+        assert_eq!(read_snipping(KEYBOARD_KEY).unwrap(), None);
+        write_snipping(KEYBOARD_KEY, Some(0)).unwrap();
+        assert_eq!(read_snipping(KEYBOARD_KEY).unwrap(), None);
+        assert!(!apps_use_dark_theme());
+    }
+
+    #[test]
+    #[cfg(windows)]
     fn registry_roundtrip() {
         let _cleanup = Cleanup;
         assert_eq!(read_snipping(TEST_KEY).unwrap(), None);

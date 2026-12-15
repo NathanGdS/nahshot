@@ -3039,6 +3039,7 @@ dependencies = [
  "fontdue",
  "global-hotkey",
  "image",
+ "libc",
  "log",
  "nahshot-i18n",
  "softbuffer",
