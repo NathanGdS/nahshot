@@ -89,6 +89,9 @@ pub fn run() {
 }
 
 fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
+    // A menu bar app on macOS: no Dock icon, windows still open from the tray.
+    #[cfg(target_os = "macos")]
+    app.set_activation_policy(tauri::ActivationPolicy::Accessory)?;
     let paths = app.path();
     let settings_path = paths.app_config_dir()?.join("settings.json");
     let settings = Settings::load(&settings_path);
@@ -112,7 +115,15 @@ fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     // The prints folder can be anywhere, so the webview's asset scope is set here
     // rather than statically: thumbnails in the grid, full images in the viewer.
     asset_scope::allow_library(app, &lib, &thumbs_dir)?;
-    let overlay = spawn_overlay(capture_flow::dispatcher(app.clone()));
+    let main = app.clone();
+    let overlay = spawn_overlay(
+        capture_flow::dispatcher(app.clone()),
+        Box::new(move |job| {
+            if let Err(e) = main.run_on_main_thread(job) {
+                error!("main thread job dropped: {e}");
+            }
+        }),
+    );
     settings::install_hotkeys(&overlay, settings.hotkey_config());
     let prints_dir = settings.prints_dir.clone();
     let first_run_done = settings.first_run_done;
@@ -155,7 +166,7 @@ pub(crate) fn apply_language(app: &AppHandle, language: Language) {
 }
 
 /// Watches the prints folder, creating it first. Failures are only logged: the app
-/// still runs, and captures fall back to `unsaved\`.
+/// still runs, and captures fall back to `unsaved/`.
 pub(crate) fn start_watcher(app: &AppHandle, prints_dir: &Path) -> Option<LibraryWatcher> {
     if let Err(e) = std::fs::create_dir_all(prints_dir) {
         warn!(
@@ -170,7 +181,7 @@ pub(crate) fn start_watcher(app: &AppHandle, prints_dir: &Path) -> Option<Librar
         .ok()
 }
 
-/// Makes the "start with Windows" registration match `enabled`.
+/// Makes the "start at login" registration match `enabled`.
 pub(crate) fn sync_autostart(
     app: &AppHandle,
     enabled: bool,

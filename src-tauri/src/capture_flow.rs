@@ -106,10 +106,12 @@ pub fn handle(app: &AppHandle, r: CaptureResult) {
     }
     // After "save as" closes, saved or cancelled: the print is in the gallery either way.
     if saved {
-        toast::show(
-            toast_kind(r.action, copied),
-            resolve_dark(theme(app), apps_use_dark_theme()),
-        );
+        let kind = toast_kind(r.action, copied);
+        if toast::NATIVE {
+            toast::show(kind, resolve_dark(theme(app), apps_use_dark_theme()));
+        } else {
+            notify_titled(app, &kind.title(), &kind.subtitle());
+        }
     }
 }
 
@@ -249,13 +251,11 @@ fn save_as(app: &AppHandle, png: &[u8], name: &str) {
 }
 
 fn notify(app: &AppHandle, body: &str) {
-    if let Err(e) = app
-        .notification()
-        .builder()
-        .title("nahshot")
-        .body(body)
-        .show()
-    {
+    notify_titled(app, "nahshot", body);
+}
+
+fn notify_titled(app: &AppHandle, title: &str, body: &str) {
+    if let Err(e) = app.notification().builder().title(title).body(body).show() {
         error!("notification failed: {e}");
     }
 }

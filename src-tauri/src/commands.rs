@@ -9,7 +9,6 @@ use nahshot_core::library::Library;
 use nahshot_core::model::{Filter, Print, PrintId, Query, SortOrder};
 use nahshot_core::ThumbCache;
 use serde::Serialize;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::PoisonError;
@@ -257,20 +256,72 @@ pub async fn copy_print(app: AppHandle, id: PrintId) -> CmdResult<()> {
     .await
 }
 
-/// Shows a print selected in a new Explorer window.
+/// Shows a print selected in the system file manager.
 #[tauri::command]
 pub async fn reveal_print(app: AppHandle, id: PrintId) -> CmdResult<()> {
     blocking(app, move |_, state| {
         let path = with_lib(state, |lib| lib.get(id))?.path;
-        // Explorer wants `/select,"<path>"` verbatim, which std's quoting would mangle.
-        // Its exit code is meaningless (1 even on success), so only spawning is checked.
-        Command::new("explorer.exe")
-            .raw_arg(format!("/select,\"{}\"", path.display()))
-            .spawn()
-            .map(drop)
-            .map_err(|e| e.to_string())
+        reveal(&path).map_err(|e| e.to_string())
     })
     .await
+}
+
+/// Opens a new Explorer window with `path` selected.
+#[cfg(windows)]
+fn reveal(path: &Path) -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    // Explorer wants `/select,"<path>"` verbatim, which std's quoting would mangle.
+    // Its exit code is meaningless (1 even on success), so only spawning is checked.
+    Command::new("explorer.exe")
+        .raw_arg(format!("/select,\"{}\"", path.display()))
+        .spawn()
+        .map(drop)
+}
+
+/// Selects `path` in a Finder window.
+#[cfg(target_os = "macos")]
+fn reveal(path: &Path) -> std::io::Result<()> {
+    Command::new("open").arg("-R").arg(path).spawn().map(drop)
+}
+
+/// Asks the file manager over D-Bus (FileManager1, which Nautilus, Dolphin, Nemo
+/// and others implement) to select `path`; without one, opens its folder instead.
+#[cfg(not(any(windows, target_os = "macos")))]
+fn reveal(path: &Path) -> std::io::Result<()> {
+    let selected = Command::new("dbus-send")
+        .args([
+            "--session",
+            "--print-reply",
+            "--dest=org.freedesktop.FileManager1",
+            "--type=method_call",
+            "/org/freedesktop/FileManager1",
+            "org.freedesktop.FileManager1.ShowItems",
+        ])
+        .arg(format!("array:string:{}", file_uri(path)))
+        .arg("string:")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if selected {
+        return Ok(());
+    }
+    let folder = path.parent().unwrap_or(path);
+    Command::new("xdg-open").arg(folder).spawn().map(drop)
+}
+
+/// `file://` URI of an absolute path, percent-encoding all but unreserved bytes and `/`.
+#[cfg(not(any(windows, target_os = "macos")))]
+fn file_uri(path: &Path) -> String {
+    use std::fmt::Write;
+    use std::os::unix::ffi::OsStrExt;
+    let mut uri = String::from("file://");
+    for &b in path.as_os_str().as_bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) {
+            uri.push(char::from(b));
+        } else {
+            let _ = write!(uri, "%{b:02X}");
+        }
+    }
+    uri
 }
 
 /// Opens (or focuses) the settings window. Async because creating a window from a
@@ -283,6 +334,15 @@ pub async fn open_settings(app: AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(not(any(windows, target_os = "macos")))]
+    fn file_uris_escape_what_a_uri_cannot_hold() {
+        assert_eq!(
+            file_uri(Path::new("/home/a b/prints/ação,1.png")),
+            "file:///home/a%20b/prints/a%C3%A7%C3%A3o%2C1.png"
+        );
+    }
     use chrono::NaiveDate;
 
     #[test]
